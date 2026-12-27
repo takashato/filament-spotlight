@@ -4,22 +4,27 @@ declare(strict_types=1);
 
 namespace Takashato\FilamentSpotlight;
 
+use Closure;
 use Filament\Facades\Filament;
+use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Promise\Utils as PromiseUtils;
 use Illuminate\Contracts\Container\Container;
 use Illuminate\Support\Collection;
 use Takashato\FilamentSpotlight\Contracts\AsyncSpotlightSource;
+use Takashato\FilamentSpotlight\Contracts\GroupedSpotlightSource;
 use Takashato\FilamentSpotlight\Contracts\SpotlightResult;
 use Takashato\FilamentSpotlight\Contracts\SpotlightSource;
+use Takashato\FilamentSpotlight\DTOs\ResultGroup;
 use Takashato\FilamentSpotlight\Recents\RecentsContributor;
+use Takashato\FilamentSpotlight\Support\SearchFailureReporter;
 use Throwable;
 
 /**
- * Search orchestrator. Pure read-only: no DB writes, no events, no side effects.
+ * Search orchestrator. Never writes to the database; a failing search is reported.
  *
- * Returns a `Collection<sourceKey, Collection<SpotlightResult>>` so the renderer
- * can group + sort by source priority order (already applied here).
+ * Returns a `Collection<groupKey, ResultGroup>` in display order. Groups without
+ * a match are left out; groups whose search failed are kept and flagged.
  */
 class SpotlightEngine
 {
@@ -29,80 +34,156 @@ class SpotlightEngine
     ) {}
 
     /**
-     * @return Collection<string, Collection<int, SpotlightResult>>
+     * @param  string|null  $activeGroup  Show rows of this group only. Other groups keep
+     *                                    their totals. An unknown key means every group.
+     * @return Collection<string, ResultGroup>
      */
-    public function search(string $query, ?int $limit = null): Collection
+    public function search(string $query, ?string $activeGroup = null): Collection
     {
         $sources = $this->registry->sources();
-        if ($sources->isEmpty()) {
-            return collect();
+        $pending = $this->startAsyncSearches($sources, $query);
+
+        $groups = $this->keyByGroup($sources->flatMap(fn (SpotlightSource $source): Collection => match (true) {
+            isset($pending[$source->key()]) => $this->searchPlain(
+                $source,
+                fn (): mixed => $pending[$source->key()]->wait(),
+                $activeGroup,
+            ),
+            $source instanceof GroupedSpotlightSource => $this->searchGrouped($source, $query, $activeGroup),
+            default => $this->searchPlain(
+                $source,
+                fn (): Collection => $source->search($query, $this->expandedLimit()),
+                $activeGroup,
+            ),
+        }));
+
+        $groups = $this->dedupe($groups)
+            ->filter(fn (ResultGroup $group): bool => $group->failed || $group->total > 0);
+
+        if ($activeGroup !== null && $groups->has($activeGroup)) {
+            return $groups->map(fn (ResultGroup $group): ResultGroup => $group->key === $activeGroup
+                ? $group
+                : $group->withResults(collect()));
         }
 
-        $perSource = $this->perSourceLimit();
-        $totalLimit = $limit ?? $this->totalLimit();
-
-        [$async, $sync] = $sources->partition(fn (SpotlightSource $s): bool => $s instanceof AsyncSpotlightSource);
-
-        /** @var array<string, Collection<int, SpotlightResult>> $groups */
-        $groups = [];
-
-        foreach ($sync as $source) {
-            $groups[$source->key()] = $this->runSource(
-                fn () => $source->search($query, $perSource),
-                $perSource,
-            );
-        }
-
-        if ($async->isNotEmpty()) {
-            /** @var array<string, PromiseInterface> $promises */
-            $promises = [];
-            foreach ($async as $source) {
-                /** @var AsyncSpotlightSource $source */
-                $promises[$source->key()] = $source->searchAsync($query, $perSource);
-            }
-            $settled = PromiseUtils::settle($promises)->wait();
-            foreach ($settled as $key => $outcome) {
-                if (($outcome['state'] ?? null) === 'fulfilled') {
-                    $groups[$key] = $this->coerceCollection($outcome['value'])->take($perSource);
-                } else {
-                    $groups[$key] = collect();
-                }
-            }
-        }
-
-        $ordered = $sources
-            ->mapWithKeys(fn (SpotlightSource $s): array => [$s->key() => $groups[$s->key()] ?? collect()])
-            ->pipe(fn (Collection $g) => $this->dedupe($g))
-            ->pipe(fn (Collection $g) => $this->applyTotalLimit($g, $totalLimit));
-
-        return $ordered;
+        return $this->applyTotalLimit($groups);
     }
 
     /**
-     * @return Collection<string, Collection<int, SpotlightResult>>
+     * @return Collection<string, ResultGroup>
      */
-    public function empty(?int $limit = null): Collection
+    public function empty(): Collection
     {
-        $sources = $this->registry->sources();
-        if ($sources->isEmpty()) {
-            return collect();
-        }
+        $limit = $this->perSourceLimit();
 
-        $perSource = $this->perSourceLimit();
-        $totalLimit = $limit ?? $this->totalLimit();
+        $groups = $this->registry->sources()->map(function (SpotlightSource $source) use ($limit): ResultGroup {
+            try {
+                $results = $this->coerceCollection($source->empty($limit))->take($limit);
+            } catch (Throwable $exception) {
+                return $this->failedGroup($source, $exception);
+            }
 
-        /** @var Collection<string, Collection<int, SpotlightResult>> $groups */
-        $groups = $sources->mapWithKeys(fn (SpotlightSource $s): array => [
-            $s->key() => $this->runSource(fn () => $s->empty($perSource), $perSource),
-        ]);
+            return new ResultGroup($source->key(), $source->label(), $source->icon(), $results, $results->count());
+        });
 
         $recents = $this->recentsGroup();
         if ($recents !== null) {
-            /** @var Collection<string, Collection<int, SpotlightResult>> $groups */
-            $groups = collect(['recents' => $recents])->merge($groups);
+            $groups = $groups->prepend(new ResultGroup(
+                'recents',
+                (string) __('spotlight::recents.title'),
+                'heroicon-o-clock',
+                $recents,
+                $recents->count(),
+            ));
         }
 
-        return $this->applyTotalLimit($this->dedupe($groups), $totalLimit);
+        return $this->applyTotalLimit(
+            $this->dedupe($this->keyByGroup($groups))
+                ->filter(fn (ResultGroup $group): bool => $group->failed || $group->total > 0),
+        );
+    }
+
+    /**
+     * Start remote searches first, so that they run while the other sources work.
+     *
+     * @param  Collection<int, SpotlightSource>  $sources
+     * @return array<string, PromiseInterface>
+     */
+    protected function startAsyncSearches(Collection $sources, string $query): array
+    {
+        $promises = [];
+        foreach ($sources as $source) {
+            if (! $source instanceof AsyncSpotlightSource) {
+                continue;
+            }
+            try {
+                $promises[$source->key()] = $source->searchAsync($query, $this->expandedLimit());
+            } catch (Throwable $exception) {
+                $promises[$source->key()] = Create::rejectionFor($exception);
+            }
+        }
+
+        // Settling drives every request at once; `wait()` then returns or throws per source.
+        PromiseUtils::settle($promises)->wait();
+
+        return $promises;
+    }
+
+    /**
+     * @return Collection<int, ResultGroup>
+     */
+    protected function searchGrouped(GroupedSpotlightSource $source, string $query, ?string $activeGroup): Collection
+    {
+        try {
+            return $source->searchGroups($query, $this->perGroupLimit(), $activeGroup, $this->expandedLimit());
+        } catch (Throwable $exception) {
+            return collect([$this->failedGroup($source, $exception)]);
+        }
+    }
+
+    /**
+     * Wrap a source without its own groups in a single group.
+     *
+     * @param  Closure(): mixed  $search
+     * @return Collection<int, ResultGroup>
+     */
+    protected function searchPlain(SpotlightSource $source, Closure $search, ?string $activeGroup): Collection
+    {
+        $limit = $this->expandedLimit();
+
+        try {
+            $hits = $this->coerceCollection($search())->take($limit);
+        } catch (Throwable $exception) {
+            return collect([$this->failedGroup($source, $exception)]);
+        }
+
+        // Duplicates are removed before rows are cut, or the total would be too high.
+        $hits = $hits->unique(fn (SpotlightResult $result): string => $this->resultKey($result))->values();
+
+        return collect([new ResultGroup(
+            key: $source->key(),
+            label: $source->label(),
+            icon: $source->icon(),
+            results: $hits->take($activeGroup === $source->key() ? $limit : $this->perGroupLimit()),
+            total: $hits->count(),
+            totalIsCapped: $hits->count() >= $limit,
+        )]);
+    }
+
+    protected function failedGroup(SpotlightSource $source, Throwable $exception): ResultGroup
+    {
+        SearchFailureReporter::report($source->key(), $exception);
+
+        return ResultGroup::failed($source->key(), $source->label(), $source->icon());
+    }
+
+    /**
+     * @param  Collection<int, ResultGroup>  $groups
+     * @return Collection<string, ResultGroup>
+     */
+    protected function keyByGroup(Collection $groups): Collection
+    {
+        return $groups->mapWithKeys(fn (ResultGroup $group): array => [$group->key => $group]);
     }
 
     /**
@@ -166,21 +247,6 @@ class SpotlightEngine
     }
 
     /**
-     * @param  callable(): mixed  $callback
-     * @return Collection<int, SpotlightResult>
-     */
-    protected function runSource(callable $callback, int $limit): Collection
-    {
-        try {
-            $result = $callback();
-        } catch (Throwable) {
-            return collect();
-        }
-
-        return $this->coerceCollection($result)->take($limit);
-    }
-
-    /**
      * @return Collection<int, SpotlightResult>
      */
     protected function coerceCollection(mixed $value): Collection
@@ -196,55 +262,50 @@ class SpotlightEngine
     }
 
     /**
-     * @param  Collection<string, Collection<int, SpotlightResult>>  $groups
-     * @return Collection<string, Collection<int, SpotlightResult>>
+     * Drop results already shown in an earlier group.
+     *
+     * @param  Collection<string, ResultGroup>  $groups
+     * @return Collection<string, ResultGroup>
      */
     protected function dedupe(Collection $groups): Collection
     {
         $seen = [];
 
-        return $groups->map(function (Collection $results) use (&$seen): Collection {
-            return $results->filter(function (SpotlightResult $r) use (&$seen): bool {
-                $key = $r->sourceKey().'::'.$r->id();
+        return $groups->map(function (ResultGroup $group) use (&$seen): ResultGroup {
+            $unique = $group->results->filter(function (SpotlightResult $result) use (&$seen): bool {
+                $key = $this->resultKey($result);
                 if (isset($seen[$key])) {
                     return false;
                 }
-                $seen[$key] = true;
 
-                return true;
+                return $seen[$key] = true;
             })->values();
+
+            return $group->withResults($unique, $group->total - ($group->results->count() - $unique->count()));
         });
     }
 
-    /**
-     * Trim to total cap by walking groups in priority order (already sorted).
-     *
-     * @param  Collection<string, Collection<int, SpotlightResult>>  $groups
-     * @return Collection<string, Collection<int, SpotlightResult>>
-     */
-    protected function applyTotalLimit(Collection $groups, int $totalLimit): Collection
+    protected function resultKey(SpotlightResult $result): string
     {
-        if ($totalLimit <= 0) {
-            /** @var Collection<string, Collection<int, SpotlightResult>> $empty */
-            $empty = $groups->map(fn (): Collection => collect());
+        return $result->sourceKey().'::'.$result->id();
+    }
 
-            return $empty;
-        }
+    /**
+     * Cap the rows shown across all groups, first groups first. Totals do not change.
+     *
+     * @param  Collection<string, ResultGroup>  $groups
+     * @return Collection<string, ResultGroup>
+     */
+    protected function applyTotalLimit(Collection $groups): Collection
+    {
+        $remaining = max(0, $this->totalLimit());
 
-        $remaining = $totalLimit;
-        /** @var array<string, Collection<int, SpotlightResult>> $trimmed */
-        $trimmed = [];
-        foreach ($groups as $key => $results) {
-            if ($remaining <= 0) {
-                $trimmed[$key] = collect();
+        return $groups->map(function (ResultGroup $group) use (&$remaining): ResultGroup {
+            $rows = $group->results->take($remaining);
+            $remaining -= $rows->count();
 
-                continue;
-            }
-            $trimmed[$key] = $results->take($remaining)->values();
-            $remaining -= $trimmed[$key]->count();
-        }
-
-        return collect($trimmed);
+            return $group->withResults($rows);
+        });
     }
 
     protected function perSourceLimit(): int
@@ -252,8 +313,18 @@ class SpotlightEngine
         return (int) (config('spotlight.limits.per_source') ?? 5);
     }
 
+    protected function perGroupLimit(): int
+    {
+        return (int) (config('spotlight.limits.per_group') ?? 3);
+    }
+
+    protected function expandedLimit(): int
+    {
+        return (int) (config('spotlight.limits.expanded') ?? 50);
+    }
+
     protected function totalLimit(): int
     {
-        return (int) (config('spotlight.limits.total') ?? 20);
+        return (int) (config('spotlight.limits.total') ?? 60);
     }
 }

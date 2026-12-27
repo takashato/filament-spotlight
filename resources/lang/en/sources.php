@@ -4,6 +4,6 @@ declare(strict_types=1);
 
 return [
     // Source labels only — UI strings live in `spotlight::spotlight.*`.
-    'resources' => 'Resources',
+    'resources' => 'Go to',
     'navigation' => 'Navigation',
 ];

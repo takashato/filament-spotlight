@@ -37,6 +37,8 @@ class FakeFilamentResource extends Resource
 
     public static bool $resolveRecordReturnsRecord = false;
 
+    public static ?\Throwable $searchThrows = null;
+
     public static function reset(): void
     {
         self::$canSearch = true;
@@ -46,6 +48,7 @@ class FakeFilamentResource extends Resource
         self::$navigationIcon = 'heroicon-o-cube';
         self::$actionsResolver = null;
         self::$resolveRecordReturnsRecord = false;
+        self::$searchThrows = null;
     }
 
     public static function canView(Model $record): bool
@@ -93,6 +96,10 @@ class FakeFilamentResource extends Resource
 
     public static function getGlobalSearchResults(string $search): Collection
     {
+        if (static::$searchThrows !== null) {
+            throw static::$searchThrows;
+        }
+
         $needle = strtolower($search);
 
         return collect(static::$rows)

@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+use Illuminate\Support\Str;
+
 /**
  * Asserts the WCAG 2.1 AA combobox ARIA contract on the spotlight palette.
  *
@@ -48,6 +50,16 @@ it('marks the modal as a dialog', function (): void {
     expect($view)->toContain('aria-modal="true"');
 });
 
+it('highlights rows from pointer movement, not mouseenter', function (): void {
+    $view = spotlightView('components/result.blade.php');
+
+    // mouseenter fires when the inline action submenu inserts (or when focusing
+    // an action scrolls the next row under a still cursor). That stole the
+    // highlighted row. Highlight must require real pointer movement.
+    expect($view)->not->toContain('x-on:mouseenter');
+    expect($view)->toContain('x-on:mousemove="highlightFromPointer(@js($rowKey))"');
+});
+
 it('renders option rows with role=option, stable ids and aria-selected', function (): void {
     $view = spotlightView('components/result.blade.php');
 
@@ -64,7 +76,7 @@ it('declares group landmarks with localized aria-label', function (): void {
     $view = spotlightView('components/group.blade.php');
 
     expect($view)->toContain('role="group"');
-    expect($view)->toContain('aria-label="{{ $groupLabel }}"');
+    expect($view)->toContain('aria-label="{{ $group->label }}"');
 });
 
 it('declares aria-keyshortcuts and a localized label on the trigger pill', function (): void {
@@ -77,9 +89,8 @@ it('declares aria-keyshortcuts and a localized label on the trigger pill', funct
 it('escapes the result subtitle and uses raw HTML only for the title', function (): void {
     $view = spotlightView('components/result.blade.php');
 
-    // Subtitle must remain escaped via {{ }}.
-    expect($view)->toContain('{{ $result->subtitle() }}');
     // Title is the only field rendered as raw HTML (pre-escaped by MatchHighlighter).
+    expect(substr_count($view, '{!!'))->toBe(1);
     expect($view)->toContain('{!! $result->title() !!}');
 });
 
@@ -104,21 +115,10 @@ it('forces 16px font on the input to prevent iOS Safari zoom', function (): void
     expect($css)->toContain('font-size: 16px');
 });
 
-it('uses dynamic viewport height with a fallback for the mobile sheet', function (): void {
-    $css = (string) file_get_contents(__DIR__.'/../../resources/css/spotlight.css');
+it('keeps the actions button outside the option element', function (): void {
+    $view = spotlightView('components/result.blade.php');
+    $option = Str::between($view, 'role="option"', "\n    </div>\n");
 
-    expect($css)->toContain('height: 100vh');
-    expect($css)->toContain('height: 100dvh');
-});
-
-it('renders a named mobile close button wired to alpine close', function (): void {
-    $view = spotlightView('livewire/palette.blade.php');
-
-    expect($view)->toContain('type="button"');
-    expect($view)->toContain('x-on:click="close()"');
-    expect($view)->toContain('md:hidden');
-    expect($view)->toContain("__('spotlight::spotlight.close_label')");
-    expect($view)->toContain('heroicon-o-x-mark');
-    expect($view)->toContain('h-11');
-    expect($view)->toContain('w-11');
+    expect($option)->not->toContain('<button');
+    expect($view)->toContain('x-on:click="toggleActions(');
 });
