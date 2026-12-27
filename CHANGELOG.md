@@ -87,5 +87,6 @@ First public release.
 - PHPStan level 5 clean (Larastan).
 - Pint clean (Laravel preset, `declare_strict_types` enforced).
 
-[Unreleased]: https://github.com/takashato/filament-spotlight/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/takashato/filament-spotlight/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/takashato/filament-spotlight/compare/v0.1.0...v1.0.0
 [0.1.0]: https://github.com/takashato/filament-spotlight/releases/tag/v0.1.0
