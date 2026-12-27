@@ -140,7 +140,7 @@ it('engine empty() prepends recents group when enabled and authenticated', funct
 
     $groups = app(SpotlightEngine::class)->empty();
     expect($groups->keys()->first())->toBe('recents');
-    expect($groups->get('recents'))->toHaveCount(1);
+    expect($groups->get('recents')->results)->toHaveCount(1);
 });
 
 it('engine empty() omits recents group when disabled', function (): void {

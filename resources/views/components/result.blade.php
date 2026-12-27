@@ -12,80 +12,81 @@
     $rowId = 'spotlight-result-'.$result->sourceKey().'-'.$result->id();
     $rowTitleId = $rowId.'-title';
     $hasActions = (bool) ($payload['has_actions'] ?? false);
+    $secondary = implode(' · ', array_filter([$result->subtitle(), $result->badge()], filled(...)));
+    $plainTitle = html_entity_decode(strip_tags($result->title()), ENT_QUOTES | ENT_HTML5, 'UTF-8');
 @endphp
 
+{{-- ARIA INVARIANT: an option cannot contain a control, so the actions button is --}}
+{{-- a sibling of the role="option" element, not a child. --}}
 <li
-    id="{{ $rowId }}"
-    role="option"
-    data-spotlight-row="{{ $rowKey }}"
-    data-spotlight-result-id="{{ $rowKey }}"
-    data-spotlight-has-actions="{{ $hasActions ? '1' : '0' }}"
-    @if ($hasActions)
-        data-spotlight-payload="{{ json_encode($payload, JSON_THROW_ON_ERROR) }}"
-        data-spotlight-title="{{ $result->title() }}"
-    @endif
-    :aria-selected="highlightedId === @js($rowKey) ? 'true' : 'false'"
-    @if ($hasActions) :aria-haspopup="'menu'" :aria-expanded="openSubmenuFor === @js($rowKey) ? 'true' : 'false'" @endif
-    class="spotlight-result group flex cursor-pointer items-center gap-3 px-4 py-2 text-sm transition"
+    role="presentation"
+    wire:key="spotlight-row-{{ $rowKey }}"
+    class="spotlight-result group flex items-center text-sm transition"
     :class="highlightedId === @js($rowKey)
         ? 'spotlight-result-active bg-primary-50 text-primary-900 dark:bg-primary-500/15 dark:text-white'
-        : 'text-gray-700 hover:bg-gray-50 dark:text-gray-200 dark:hover:bg-white/5'"
-    x-on:click="dispatchResult(@js([
-        'sourceKey' => $result->sourceKey(),
-        'resultId'  => $result->id(),
-        'title'     => $result->title(),
-        'directive' => $directive,
-        'payload'   => $payload,
-    ]))"
+        : 'text-gray-900 hover:bg-gray-50 dark:text-gray-100 dark:hover:bg-white/5'"
     x-on:mousemove="highlightFromPointer(@js($rowKey))"
 >
-    @if ($result->icon())
-        <x-filament::icon :icon="$result->icon()" class="h-4 w-4 flex-none text-gray-400 group-hover:text-gray-500 dark:text-gray-500" />
-    @else
-        <span class="h-4 w-4 flex-none"></span>
-    @endif
-
-    <div class="flex min-w-0 flex-1 items-center gap-2">
-        <span id="{{ $rowTitleId }}" class="truncate">
-            {{-- ARIA INVARIANT: title is the ONLY field rendered as raw HTML. --}}
-            {{-- MatchHighlighter (Phase 3) e()-escapes the source title and wraps --}}
-            {{-- matched substrings with <mark>. Anything that bypasses the highlighter --}}
-            {{-- and lands here unescaped is a P0 XSS regression. --}}
-            {!! $result->title() !!}
-        </span>
-        @if ($result->subtitle())
-            {{-- Subtitle is plain text — always escape via {{ }}. --}}
-            <span class="truncate text-xs text-gray-500 dark:text-gray-400">{{ $result->subtitle() }}</span>
+    <div
+        id="{{ $rowId }}"
+        role="option"
+        data-spotlight-row="{{ $rowKey }}"
+        data-spotlight-has-actions="{{ $hasActions ? '1' : '0' }}"
+        @if ($hasActions) data-spotlight-payload="{{ json_encode($payload, JSON_THROW_ON_ERROR) }}" @endif
+        :aria-selected="highlightedId === @js($rowKey) ? 'true' : 'false'"
+        class="flex min-h-[56px] min-w-0 flex-1 cursor-pointer items-center gap-3 py-2 pe-2 ps-4 md:min-h-[44px]"
+        x-on:click="dispatchResult(@js([
+            'sourceKey' => $result->sourceKey(),
+            'resultId'  => $result->id(),
+            'title'     => $result->title(),
+            'directive' => $directive,
+            'payload'   => $payload,
+        ]))"
+    >
+        @if ($result->icon())
+            <x-filament::icon :icon="$result->icon()" class="h-5 w-5 flex-none text-gray-400 dark:text-gray-500" aria-hidden="true" />
+        @else
+            <span class="h-5 w-5 flex-none"></span>
         @endif
+
+        <div class="min-w-0 flex-1 md:flex md:items-center md:gap-4">
+            <span id="{{ $rowTitleId }}" class="line-clamp-2 text-[15px] leading-snug [overflow-wrap:anywhere] md:line-clamp-1 md:flex-1 md:text-[14px]">
+                {{-- SECURITY: the title is the ONLY field rendered as raw HTML. --}}
+                {{-- MatchHighlighter escapes the source title and wraps matches in --}}
+                {{-- <mark>. Anything that skips it and lands here is an XSS hole. --}}
+                {!! $result->title() !!}
+            </span>
+            @if ($secondary !== '')
+                <span class="block truncate text-[13px] text-gray-600 md:max-w-[45%] md:flex-none dark:text-gray-400">{{ $secondary }}</span>
+            @endif
+        </div>
     </div>
 
-    @if ($result->badge())
-        <span class="rounded-full bg-gray-100 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-gray-600 dark:bg-white/5 dark:text-gray-400">
-            {{ $result->badge() }}
-        </span>
-    @endif
-
     @if ($hasActions)
-        <span
-            class="hidden items-center gap-1 rounded border border-gray-200 px-1.5 py-0.5 text-[10px] font-medium text-gray-500 sm:inline-flex dark:border-white/10 dark:text-gray-400"
-            :class="highlightedId === @js($rowKey) ? 'opacity-100' : 'opacity-60'"
-            aria-hidden="true"
-            title="{{ __('spotlight::spotlight.actions.label') }}"
+        <button
+            type="button"
+            x-on:click="toggleActions(@js($rowKey))"
+            aria-label="{{ __('spotlight::spotlight.actions.for', ['title' => $plainTitle]) }}"
+            :aria-expanded="openSubmenuFor === @js($rowKey) ? 'true' : 'false'"
+            :aria-busy="submenuLoading && openSubmenuFor === @js($rowKey) ? 'true' : 'false'"
+            class="me-1 inline-flex h-[44px] w-[44px] flex-none items-center justify-center rounded-lg text-gray-500 hover:bg-gray-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary-500 aria-busy:animate-pulse md:h-[36px] md:w-[36px] dark:text-gray-400 dark:hover:bg-white/10"
         >
-            <kbd class="font-sans">{{ __('spotlight::spotlight.actions.tab_hint') }}</kbd>
-        </span>
+            <x-filament::icon icon="heroicon-m-ellipsis-horizontal" class="h-5 w-5" aria-hidden="true" />
+        </button>
     @endif
 </li>
 
-{{-- Inline actions submenu: renders directly below the highlighted row so the --}}
-{{-- actions sit under the row's content. Tab focuses the first action. --}}
+{{-- Actions sit right below their row. Alpine hides them; the server only adds them. --}}
 @if ($isHighlighted && $hasActions)
-    <li role="presentation" data-spotlight-submenu-row="{{ $rowKey }}">
+    <li
+        role="presentation"
+        wire:key="spotlight-submenu-{{ $rowKey }}"
+        data-spotlight-submenu-row="{{ $rowKey }}"
+        x-show="openSubmenuFor === @js($rowKey)"
+    >
         <x-spotlight::action-submenu
             :actions="$actions"
-            :result-id="$rowKey"
-            :result-title="$result->title()"
-            :title-id="$rowTitleId"
+            :result-title="$plainTitle"
         />
     </li>
 @endif

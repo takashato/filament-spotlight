@@ -55,13 +55,21 @@ it('returns engine search results when query is set', function (): void {
 
     expect($groups)->toBeInstanceOf(Collection::class)
         ->and($groups->has('fake'))->toBeTrue();
-    expect($groups->get('fake')->pluck('title')->all())->toContain('Apple shipment');
+    expect($groups->get('fake')->results->pluck('title')->all())->toContain('Apple shipment');
+});
+
+it('clears the active group when the query changes', function (): void {
+    $palette = makePalette();
+    $palette->activeGroup = 'fake';
+    $palette->updatedQuery();
+
+    expect($palette->activeGroup)->toBeNull();
 });
 
 it('returns empty-state composition when query is blank', function (): void {
     $groups = makePalette()->groups();
 
-    expect($groups->get('fake')->count())->toBeGreaterThan(0);
+    expect($groups->get('fake')->results->count())->toBeGreaterThan(0);
 });
 
 it('rejects javascript: urls', function (): void {

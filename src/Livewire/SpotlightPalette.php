@@ -16,7 +16,7 @@ use Illuminate\Support\Collection;
 use Livewire\Attributes\Computed;
 use Livewire\Attributes\On;
 use Livewire\Component;
-use Takashato\FilamentSpotlight\Contracts\SpotlightResult;
+use Takashato\FilamentSpotlight\DTOs\ResultGroup;
 use Takashato\FilamentSpotlight\Sources\FilamentResourceSource;
 use Takashato\FilamentSpotlight\Spotlight;
 use Takashato\FilamentSpotlight\SpotlightEngine;
@@ -44,6 +44,12 @@ class SpotlightPalette extends Component implements HasActions, HasSchemas
     public ?string $highlightedId = null;
 
     /**
+     * Key of the only group to show, or null for all. Client input: the engine
+     * treats an unknown key as null.
+     */
+    public ?string $activeGroup = null;
+
+    /**
      * @var array<string, array<int, Action>>
      */
     protected array $resolvedActionsCache = [];
@@ -53,6 +59,7 @@ class SpotlightPalette extends Component implements HasActions, HasSchemas
     {
         $this->isOpen = true;
         $this->query = '';
+        $this->activeGroup = null;
         $this->highlightedId = null;
         $this->resolvedActionsCache = [];
     }
@@ -62,6 +69,7 @@ class SpotlightPalette extends Component implements HasActions, HasSchemas
     {
         $this->isOpen = false;
         $this->query = '';
+        $this->activeGroup = null;
         $this->highlightedId = null;
         $this->resolvedActionsCache = [];
     }
@@ -140,12 +148,18 @@ class SpotlightPalette extends Component implements HasActions, HasSchemas
     {
         // Resetting highlight forces the JS layer to re-pick the first row.
         $this->highlightedId = null;
+        $this->activeGroup = null;
+    }
+
+    public function updatedActiveGroup(): void
+    {
+        $this->highlightedId = null;
     }
 
     /**
      * Computed groups — engine-driven; never mutates state.
      *
-     * @return Collection<string, Collection<int, SpotlightResult>>
+     * @return Collection<string, ResultGroup>
      */
     #[Computed]
     public function groups(): Collection
@@ -155,7 +169,7 @@ class SpotlightPalette extends Component implements HasActions, HasSchemas
 
         return $trimmed === ''
             ? $engine->empty()
-            : $engine->search($trimmed);
+            : $engine->search($trimmed, $this->activeGroup);
     }
 
     /**

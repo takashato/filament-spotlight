@@ -21,7 +21,7 @@ interface SpotlightSource
 }
 ```
 
-Both `search()` and `empty()` MUST return a `Collection<int, SpotlightResult>`. The default DTO is `Takashato\FilamentSpotlight\DTOs\Result`.
+`$limit` is `limits.expanded` (50) for `search()` and `limits.per_source` (5) for `empty()`. Both MUST return a `Collection<int, SpotlightResult>`. The default DTO is `Takashato\FilamentSpotlight\DTOs\Result`.
 
 ## Full example
 
@@ -121,13 +121,13 @@ Returning `collect()` is fine — the source simply contributes nothing to the e
 
 ## Built-in: Resource Actions
 
-`FilamentResourceSource` surfaces every Filament resource's existing `Resource::getGlobalSearchResultActions(Model $record): array` inside the palette as a Tab-activated submenu — the same pattern Filament's built-in global search uses on the topbar, but mounted on the palette.
+`FilamentResourceSource` surfaces every Filament resource's existing `Resource::getGlobalSearchResultActions(Model $record): array` inside the palette as a submenu below the row — the same pattern Filament's built-in global search uses on the topbar, but mounted on the palette.
 
 ### How it works
 
 1. When `FilamentResourceSource` maps a result, it sets `payload.has_actions = true` if the resource overrides `getGlobalSearchResultActions()` (detected via reflection, cached per FQCN).
-2. The palette renders a `Tab` hint chip on rows where `has_actions` is true. The chip is purely visual — keyboard activation is the only entry point.
-3. Pressing **Tab** on a focused row dispatches `$wire.loadActionsForFocused($resultId, $payload)`. The server re-resolves the record (route binding + `canView()`), fetches the action list, namespaces each action `name` to `spotlight::{$resultId}::{$originalName}`, and caches the array per result id.
+2. The palette renders a three-dot button on those rows. On the mobile sheet it is the only way to open the actions. From the `md` breakpoint up, the actions of the highlighted row also load on their own.
+3. Opening the actions calls `$wire.loadActionsForFocused($resultId, $payload)`. The server re-resolves the record (route binding + `canView()`), fetches the action list, namespaces each action `name` to `spotlight::{$resultId}::{$originalName}`, and caches the array per result id.
 4. The submenu renders Filament action buttons via the standard render path. Filament's full action lifecycle works — modals, confirmations, schema-backed forms, authorization, redirects.
 5. Actions assuming a non-palette host context (e.g. a `ListRecords` page) are wrapped in `try/catch` per-action; offenders are dropped silently rather than failing the whole submenu.
 
@@ -135,11 +135,11 @@ Returning `collect()` is fine — the source simply contributes nothing to the e
 
 | Key | When |
 | --- | --- |
-| `Tab` on focused row | Open submenu (if `has_actions === true`) |
-| `↑`/`↓` inside submenu | Cycle action items |
-| `Enter` on action item | Fire the action (modal, confirm, form, etc.) |
-| `Esc` with submenu open | Close submenu, return focus to row |
-| `Tab` with submenu open | Close submenu, return focus to search input |
+| `Tab` in the search input | Move to the first action of the highlighted row, if it has any |
+| `↑`/`↓` on an action | Cycle action items |
+| `Enter` on an action | Fire the action (modal, confirm, form, etc.) |
+| `Esc` or `Shift+Tab` on an action | Return to the search input |
+| `Tab` on the last action | Move on to the next control, for example "View all" |
 
 ### Config flag
 
@@ -156,13 +156,33 @@ Returning `collect()` is fine — the source simply contributes nothing to the e
 ],
 ```
 
-When `actions.enabled === false`, `resolveActionsFor()` returns `[]` and `payload.has_actions` is never set, so no Tab hint renders.
+When `actions.enabled === false`, `resolveActionsFor()` returns `[]` and `payload.has_actions` is never set, so no three-dot button renders.
 
 ### Limitations
 
 - **Resource shortcut rows** (empty-state) and **recents** do not surface actions — the action surface is record-bound. Recents stay primary-handler-only by design.
 - **Custom sources** cannot attach Filament actions yet — the `Result` DTO is intentionally serializable, and `Action` instances are not. Sources implementing `SpotlightSource` directly should expose their own primary handler via `Handler::*` directives.
 - Action `name` collisions across rows are handled via namespacing (`spotlight::{$resultId}::{$originalName}`), so the same `edit` action on different rows registers cleanly inside Filament's action registry.
+
+## Optional: `GroupedSpotlightSource`
+
+By default the engine shows a source as one group: `label()` as the header, 3 rows, and "View all" when more match. Implement `Takashato\FilamentSpotlight\Contracts\GroupedSpotlightSource` when one source covers several types that each need their own group. `FilamentResourceSource` does this, with one group per resource.
+
+```php
+public function searchGroups(string $query, int $perGroup, ?string $expandedGroup, int $expandedLimit): Collection
+```
+
+Return a `Collection<int, ResultGroup>`:
+
+- Prefix group keys with `key()`. Keys reach the browser, so do not put class names in them.
+- Return `$perGroup` rows, or `$expandedLimit` rows for the group whose key equals `$expandedGroup`. That key is client input; ignore an unknown one.
+- Set `total` to the number of hits, and `totalIsCapped` when the search stopped at a limit.
+- Omit types without a match, and types the current user cannot access.
+- Return `ResultGroup::failed(...)` for a type that throws, so that the other types still show.
+
+### Order of resource groups
+
+`FilamentResourceSource` sorts by `Resource::getGlobalSearchSort()`, lowest first. An unset value counts as 0, so a negative `$globalSearchSort` puts a resource before the others.
 
 ## Optional: `RecentsAware`
 

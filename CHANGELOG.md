@@ -6,7 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+See [docs/upgrade.md](docs/upgrade.md) for the upgrade steps.
+
+### Added
+
+- Results are grouped by type, with 3 rows and a total for each group. Type chips and "View all" show one group, up to 50 rows.
+- `GroupedSpotlightSource` contract and `ResultGroup` DTO. `FilamentResourceSource` returns one group per resource, ordered by `getGlobalSearchSort()`.
+- A group whose search fails says so, and the exception is reported at most once in 5 minutes.
+- Mobile sheet: labelled "Close" button, clear button, a list that fills the space above the on-screen keyboard, and a three-dot button for row actions.
+- Topbar trigger that looks like a search field, fills the free topbar space on mobile, and shows the shortcut for the platform (`⌘K` or `Ctrl K`).
+
+### Changed
+
+- **Breaking:** `SpotlightEngine::search()` and `empty()` return `Collection<string, ResultGroup>`; `search()` takes `?string $activeGroup` as its second argument.
+- New limits `per_group` (3) and `expanded` (50). `total` rises from 20 to 60. `per_source` applies only to the blank query.
+- Rows no longer show class names. Recents show the resource label.
+- Row actions are requested only for rows that have them.
+
 ### Fixed
+
+- One resource can no longer push the results of another one out of the list.
+- After typing, the first row is highlighted and Enter opens it. The palette listened to browser events that Livewire 4 does not send.
+- Enter pressed before the results arrive opens the first new row, not an old one. Enter that ends an IME composition opens nothing.
+- The configured shortcut and the translated announcements now reach the browser script.
 
 - Focusing a result's inline action no longer steals the row highlight onto the next record. Row hover now requires real pointer movement (`mousemove`) and keyboard submenu focus briefly ignores pointer highlight.
 

@@ -63,21 +63,6 @@ final class ResourceMetaResolver
 
     /**
      * @param  class-string<\Filament\Resources\Resource>  $resource
-     * @return class-string|null
-     */
-    public static function model(string $resource): ?string
-    {
-        try {
-            $model = $resource::getModel();
-
-            return $model !== '' ? $model : null;
-        } catch (Throwable) {
-            return null;
-        }
-    }
-
-    /**
-     * @param  class-string<\Filament\Resources\Resource>  $resource
      */
     public static function hasNavigationLabel(string $resource): bool
     {

@@ -14,8 +14,13 @@ return [
     ],
 
     'limits' => [
+        // Rows per source while the query is blank.
         'per_source' => 5,
-        'total' => 20,
+        // Rows per result group while searching, and for the group the user expands.
+        'per_group' => 3,
+        'expanded' => 50,
+        // Cap across all groups; does not apply to an expanded group.
+        'total' => 60,
         'per_source_timeout_ms' => 500,
     ],
 

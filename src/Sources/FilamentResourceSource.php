@@ -14,13 +14,15 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Gate;
 use ReflectionMethod;
+use Takashato\FilamentSpotlight\Contracts\GroupedSpotlightSource;
 use Takashato\FilamentSpotlight\Contracts\RecentsAware;
 use Takashato\FilamentSpotlight\Contracts\SpotlightResult;
-use Takashato\FilamentSpotlight\Contracts\SpotlightSource;
 use Takashato\FilamentSpotlight\DTOs\Handler;
 use Takashato\FilamentSpotlight\DTOs\Result;
+use Takashato\FilamentSpotlight\DTOs\ResultGroup;
 use Takashato\FilamentSpotlight\Support\MatchHighlighter;
 use Takashato\FilamentSpotlight\Support\ResourceMetaResolver;
+use Takashato\FilamentSpotlight\Support\SearchFailureReporter;
 use Throwable;
 
 /**
@@ -31,7 +33,7 @@ use Throwable;
  * Design note: the resources resolver is constructor-injected to keep tests
  * fast and decoupled from a fully booted panel. Defaults to `Filament::getResources()`.
  */
-class FilamentResourceSource implements RecentsAware, SpotlightSource
+class FilamentResourceSource implements GroupedSpotlightSource, RecentsAware
 {
     /** @var (Closure(): iterable<int, class-string<\Filament\Resources\Resource>>) */
     private Closure $resourcesResolver;
@@ -80,42 +82,87 @@ class FilamentResourceSource implements RecentsAware, SpotlightSource
         return (bool) (config('spotlight.sources.'.self::class.'.enabled') ?? true);
     }
 
+    /**
+     * Flat list for the base contract. The engine uses `searchGroups()`.
+     */
     public function search(string $query, int $limit): Collection
     {
-        $needle = trim($query);
-        if ($needle === '') {
+        if (trim($query) === '') {
             return $this->empty($limit);
         }
 
-        $resources = $this->searchableResources();
-        if ($resources === []) {
+        return $this->searchGroups($query, $limit, null, $limit)
+            ->flatMap(fn (ResultGroup $group): Collection => $group->results)
+            ->take($limit)
+            ->values();
+    }
+
+    public function searchGroups(string $query, int $perGroup, ?string $expandedGroup, int $expandedLimit): Collection
+    {
+        $needle = trim($query);
+        if ($needle === '') {
             return collect();
         }
 
-        $subLimit = max(1, (int) floor($limit / max(1, count($resources))));
+        return collect($this->searchableResources())
+            ->map(function (string $resource) use ($needle, $perGroup, $expandedGroup, $expandedLimit): ?ResultGroup {
+                $key = $this->groupKey($resource);
 
-        $out = collect();
-        foreach ($resources as $resource) {
-            try {
-                /** @var Collection<int, GlobalSearchResult> $hits */
-                $hits = $resource::getGlobalSearchResults($needle);
-            } catch (Throwable) {
-                continue;
+                return $this->searchResource($resource, $needle, $key === $expandedGroup ? $expandedLimit : $perGroup, $expandedLimit);
+            })
+            ->filter()
+            ->values();
+    }
+
+    /**
+     * Search one resource. Returns null when nothing matches.
+     *
+     * @param  class-string<\Filament\Resources\Resource>  $resource
+     */
+    protected function searchResource(string $resource, string $needle, int $rows, int $maxTotal): ?ResultGroup
+    {
+        $key = $this->groupKey($resource);
+        $label = ResourceMetaResolver::label($resource);
+        $icon = ResourceMetaResolver::icon($resource) ?? $this->icon();
+
+        try {
+            /** @var Collection<int, GlobalSearchResult> $hits */
+            $hits = $resource::getGlobalSearchResults($needle);
+            $searchLimit = $resource::getGlobalSearchResultsLimit();
+
+            $openable = $hits->filter(fn (GlobalSearchResult $hit): bool => $hit->url !== '')->values();
+            if ($openable->isEmpty()) {
+                return null;
             }
 
-            $mapped = $hits
-                ->take($subLimit)
-                ->map(fn (GlobalSearchResult $gsr): ?Result => $this->mapResult($gsr, $resource, $needle))
-                ->filter()
-                ->values();
+            // Only the rows to show are mapped; the other hits just count.
+            $results = $openable
+                ->take($rows)
+                ->map(fn (GlobalSearchResult $hit): SpotlightResult => $this->mapResult($hit, $resource, $needle));
+        } catch (Throwable $exception) {
+            SearchFailureReporter::report($key, $exception);
 
-            $out = $out->concat($mapped);
-            if ($out->count() >= $limit) {
-                break;
-            }
+            return ResultGroup::failed($key, $label, $icon);
         }
 
-        return $out->take($limit)->values();
+        return new ResultGroup(
+            key: $key,
+            label: $label,
+            icon: $icon,
+            results: $results,
+            total: min($openable->count(), $maxTotal),
+            totalIsCapped: $hits->count() >= $searchLimit || $openable->count() > $maxTotal,
+        );
+    }
+
+    /**
+     * The key reaches the browser, so it must not contain the class name.
+     *
+     * @param  class-string<\Filament\Resources\Resource>  $resource
+     */
+    protected function groupKey(string $resource): string
+    {
+        return $this->key().':'.substr(sha1($resource), 0, 12);
     }
 
     public function empty(int $limit): Collection
@@ -179,9 +226,6 @@ class FilamentResourceSource implements RecentsAware, SpotlightSource
             ? $payload['title']
             : ResourceMetaResolver::label($resource);
 
-        $modelClass = ResourceMetaResolver::model($resource);
-        $badge = $modelClass !== null ? class_basename($modelClass) : class_basename($resource);
-
         return new Result(
             id: $resultId,
             title: htmlspecialchars($title, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
@@ -189,7 +233,7 @@ class FilamentResourceSource implements RecentsAware, SpotlightSource
             handler: Handler::url($url),
             subtitle: null,
             icon: ResourceMetaResolver::icon($resource) ?? $this->icon(),
-            badge: $badge,
+            badge: ResourceMetaResolver::label($resource),
             payload: $payload,
         );
     }
@@ -355,6 +399,12 @@ class FilamentResourceSource implements RecentsAware, SpotlightSource
         return $this->hasActionsCache[$resource] = $declaringClass !== Resource::class;
     }
 
+    /**
+     * Resources the user may search, in the order of Filament's own global search:
+     * `getGlobalSearchSort()`, where an unset value counts as 0.
+     *
+     * @return array<int, class-string<\Filament\Resources\Resource>>
+     */
     protected function searchableResources(): array
     {
         try {
@@ -377,18 +427,17 @@ class FilamentResourceSource implements RecentsAware, SpotlightSource
             }
         }
 
+        usort($list, fn (string $a, string $b): int => ($a::getGlobalSearchSort() ?? 0) <=> ($b::getGlobalSearchSort() ?? 0));
+
         return $list;
     }
 
     /**
      * @param  class-string<\Filament\Resources\Resource>  $resource
      */
-    protected function mapResult(GlobalSearchResult $gsr, string $resource, string $query): ?Result
+    protected function mapResult(GlobalSearchResult $gsr, string $resource, string $query): SpotlightResult
     {
         $url = $gsr->url;
-        if ($url === '') {
-            return null;
-        }
 
         $titleString = $gsr->title instanceof Htmlable
             ? strip_tags($gsr->title->toHtml())
@@ -401,9 +450,6 @@ class FilamentResourceSource implements RecentsAware, SpotlightSource
             }
         }
         $subtitle = $detailsParts !== [] ? implode(' · ', $detailsParts) : null;
-
-        $modelClass = ResourceMetaResolver::model($resource);
-        $badge = $modelClass !== null ? class_basename($modelClass) : class_basename($resource);
 
         $recordKey = $this->extractRecordKey($gsr, $url);
         $id = 'resources:'.sha1($resource.'|'.$titleString.'|'.$url);
@@ -427,7 +473,6 @@ class FilamentResourceSource implements RecentsAware, SpotlightSource
             handler: Handler::url($url),
             subtitle: $subtitle,
             icon: ResourceMetaResolver::icon($resource),
-            badge: $badge,
             payload: $payload,
         );
     }
@@ -511,7 +556,6 @@ class FilamentResourceSource implements RecentsAware, SpotlightSource
             handler: Handler::url($url ?? '#'),
             subtitle: null,
             icon: ResourceMetaResolver::icon($resource) ?? $this->icon(),
-            badge: class_basename($resource),
             payload: [
                 'kind' => 'shortcut',
                 'resource' => $resource,

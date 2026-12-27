@@ -5,10 +5,9 @@
  * announcements, focus trap, and the `spotlight:dispatch` browser-event consumer
  * that turns server-validated directives into actual navigation / event emission.
  *
- * Phase 6 hardening:
- *   - Parses `mod+shift+k` style bindings (mirrors PHP KeyBindingParser)
- *   - Cycles Tab focus inside the modal (no library)
- *   - Recomputes results announcement reactively from data-spotlight-row count
+ * - Parses `mod+shift+k` style bindings (mirrors PHP KeyBindingParser)
+ * - Cycles Tab focus inside the modal (no library)
+ * - Acts only on rows that belong to the typed query; an earlier Enter waits
  */
 const SHORTCUT_INPUT_TARGETS = ['INPUT', 'TEXTAREA'];
 const FOCUSABLE_SELECTOR = [
@@ -22,6 +21,11 @@ const FOCUSABLE_SELECTOR = [
 
 const MOD_TOKENS = ['mod', 'cmd', 'meta', 'ctrl', 'control'];
 const ALT_TOKENS = ['alt', 'option', 'opt'];
+
+// Filament prints the script data of every plugin into `window.filamentData`.
+function spotlightConfig() {
+    return window.filamentData?.spotlightConfig;
+}
 
 function parseShortcut(raw) {
     const value = (typeof raw === 'string' ? raw : 'mod+k').toLowerCase().trim();
@@ -56,16 +60,51 @@ function matchesShortcut(event, binding) {
     return event.key.toLowerCase() === binding.key;
 }
 
+// Write a binding the way the platform does: `⇧⌘K` on Apple, `Ctrl Shift K` elsewhere.
+function shortcutLabel(binding, isApple) {
+    const key = binding.key.length === 1
+        ? binding.key.toUpperCase()
+        : binding.key.charAt(0).toUpperCase() + binding.key.slice(1);
+
+    if (isApple) {
+        return (binding.alt ? '⌥' : '') + (binding.shift ? '⇧' : '') + (binding.mod ? '⌘' : '') + key;
+    }
+
+    return [binding.mod && 'Ctrl', binding.alt && 'Alt', binding.shift && 'Shift', key].filter(Boolean).join(' ');
+}
+
+function isApplePlatform() {
+    const platform = navigator.userAgentData?.platform || navigator.platform || '';
+
+    return /mac|iphone|ipad|ipod/i.test(platform);
+}
+
+function spotlightTrigger() {
+    return {
+        shortcutLabel: shortcutLabel(
+            parseShortcut(spotlightConfig()?.shortcut?.keys ?? 'mod+k'),
+            isApplePlatform(),
+        ),
+    };
+}
+
 function spotlight() {
     return {
         isOpen: false,
         highlightedId: null,
         previouslyFocused: null,
-        binding: parseShortcut(window.spotlightConfig?.shortcut?.keys ?? 'mod+k'),
+        binding: parseShortcut(spotlightConfig()?.shortcut?.keys ?? 'mod+k'),
         resultsAnnouncement: '',
         openSubmenuFor: null,
         submenuLoading: false,
-        _morphHandler: null,
+        // Query of an Enter pressed before its results arrived, or null.
+        pendingEnterQuery: null,
+        // Group key last asked from the server, or null for every group.
+        requestedGroup: null,
+        _renderedResultsKey: null,
+        _stopMorphHook: null,
+        _globalKeyHandler: null,
+        _syncViewport: null,
         _ignorePointerHighlight: false,
         _ignorePointerHighlightTimer: null,
 
@@ -75,17 +114,14 @@ function spotlight() {
         },
 
         init() {
-            window.addEventListener('keydown', (event) => this.handleGlobalKey(event));
+            this._globalKeyHandler = (event) => this.handleGlobalKey(event);
+            window.addEventListener('keydown', this._globalKeyHandler);
 
-            // Recompute live-region announcement + auto-highlight the first row
-            // whenever Livewire morphs the result list. Keyboard users always see
-            // an active target without needing to press ArrowDown first.
-            this._morphHandler = () => {
-                this.recomputeAnnouncement();
-                this.ensureHighlight();
-            };
-            document.addEventListener('livewire:morphed', this._morphHandler);
-            document.addEventListener('livewire:update', this._morphHandler);
+            this._stopMorphHook = window.Livewire?.hook('morphed', ({ component }) => {
+                if (component.id === this.$wire.$id) {
+                    this.onMorphed();
+                }
+            });
 
             // Auto-load per-row actions whenever the highlight changes. Debounce
             // so arrow-key spamming doesn't fire a request per intermediate row.
@@ -93,10 +129,10 @@ function spotlight() {
         },
 
         destroy() {
-            if (this._morphHandler) {
-                document.removeEventListener('livewire:morphed', this._morphHandler);
-                document.removeEventListener('livewire:update', this._morphHandler);
-            }
+            window.removeEventListener('keydown', this._globalKeyHandler);
+            this._stopMorphHook?.();
+            this.untrackViewport();
+            clearTimeout(this._loadActionsTimer);
             if (this._ignorePointerHighlightTimer) {
                 clearTimeout(this._ignorePointerHighlightTimer);
             }
@@ -106,9 +142,13 @@ function spotlight() {
             if (this.isOpen) return;
             this.previouslyFocused = document.activeElement;
             this.isOpen = true;
+            // The query stays from the last time, but a filter would hide results.
+            if (this.requestedGroup !== null) this.showGroup(null);
             document.body.style.overflow = 'hidden';
+            this.trackViewport();
             this.$nextTick(() => {
                 this.$refs.input?.focus();
+                this._renderedResultsKey = this.resultsKey();
                 this.recomputeAnnouncement(true);
                 this.ensureHighlight();
             });
@@ -118,6 +158,8 @@ function spotlight() {
             if (!this.isOpen) return;
             this.isOpen = false;
             document.body.style.overflow = '';
+            this.untrackViewport();
+            this.pendingEnterQuery = null;
             this.highlightedId = null;
             this.resultsAnnouncement = '';
             this.openSubmenuFor = null;
@@ -129,6 +171,100 @@ function spotlight() {
             }
             if (this.previouslyFocused?.focus) {
                 this.previouslyFocused.focus();
+            }
+        },
+
+        // The iOS keyboard covers the page without resizing it: only the visual
+        // viewport shrinks. The mobile sheet follows these variables, and falls
+        // back to `100dvh` where the API is missing.
+        trackViewport() {
+            const viewport = window.visualViewport;
+            if (!viewport || this._syncViewport) return;
+
+            this._syncViewport = () => {
+                const style = this.$refs.overlay?.style;
+                style?.setProperty('--spotlight-viewport-height', `${viewport.height}px`);
+                style?.setProperty('--spotlight-viewport-top', `${viewport.offsetTop}px`);
+            };
+            viewport.addEventListener('resize', this._syncViewport);
+            viewport.addEventListener('scroll', this._syncViewport);
+            this._syncViewport();
+        },
+
+        untrackViewport() {
+            if (!this._syncViewport) return;
+            window.visualViewport.removeEventListener('resize', this._syncViewport);
+            window.visualViewport.removeEventListener('scroll', this._syncViewport);
+            this._syncViewport = null;
+        },
+
+        usesMobileSheet() {
+            return window.matchMedia('(max-width: 767px)').matches;
+        },
+
+        onQueryInput() {
+            this.pendingEnterQuery = null;
+            if (this.requestedGroup === null) return;
+
+            // The server drops the group with the new query. Setting it here too keeps
+            // a chip tapped just before from coming back in the same request.
+            this.requestedGroup = null;
+            this.$wire.set('activeGroup', null, false);
+        },
+
+        clearQuery() {
+            this.onQueryInput();
+            this.$wire.set('query', '');
+            this.$refs.input?.focus();
+        },
+
+        // Show one group, or every group when the key is null.
+        showGroup(key) {
+            this.requestedGroup = key;
+            this.$wire.set('activeGroup', key);
+        },
+
+        // "View all" is removed by the next render, so focus must move first. On the
+        // mobile sheet the list takes it, because the input would open the keyboard.
+        viewAll(key) {
+            this.showGroup(key);
+            (this.usesMobileSheet() ? this.$refs.list : this.$refs.input)?.focus();
+        },
+
+        // Whether the rows on screen belong to the text in the input and the chosen group.
+        resultsAreCurrent() {
+            const rendered = this.$refs.list?.dataset ?? {};
+            const typed = this.$refs.input?.value ?? '';
+
+            return (rendered.spotlightQuery ?? '').trim() === typed.trim()
+                && (rendered.spotlightGroup ?? '') === (this.requestedGroup ?? '');
+        },
+
+        // Changes when the server renders another query or group.
+        resultsKey() {
+            const data = this.$refs.list?.dataset ?? {};
+
+            return JSON.stringify([data.spotlightQuery, data.spotlightGroup]);
+        },
+
+        onMorphed() {
+            const resultsKey = this.resultsKey();
+
+            if (resultsKey !== this._renderedResultsKey) {
+                this._renderedResultsKey = resultsKey;
+                if (this.$refs.list) this.$refs.list.scrollTop = 0;
+                this.openSubmenuFor = null;
+                this.highlightedId = null;
+                // The first row can keep its id, and then no highlight change fires.
+                this.scheduleLoadActions();
+            }
+
+            this.recomputeAnnouncement();
+            this.ensureHighlight();
+
+            if (this.pendingEnterQuery !== null && this.resultsAreCurrent()) {
+                this.pendingEnterQuery = null;
+                this.activateHighlighted();
             }
         },
 
@@ -182,12 +318,17 @@ function spotlight() {
                     this.moveHighlightTo(-1);
                     break;
                 case 'Enter':
-                    if (this.activateHighlighted()) {
-                        event.preventDefault();
+                    // This Enter ends an IME composition, for example Vietnamese Telex.
+                    if (event.isComposing) break;
+                    event.preventDefault();
+                    if (this.resultsAreCurrent()) {
+                        this.activateHighlighted();
+                    } else {
+                        this.pendingEnterQuery = this.$refs.input.value;
                     }
                     break;
                 case 'Tab':
-                    if (this.focusFirstSubmenuItem()) {
+                    if (event.shiftKey ? this.focusActiveChip() : this.focusFirstSubmenuItem()) {
                         event.preventDefault();
                     }
                     break;
@@ -204,35 +345,45 @@ function spotlight() {
         },
 
         loadActionsForCurrentRow() {
-            if (!this.isOpen) return;
+            if (!this.isOpen || this.usesMobileSheet()) return;
             const row = this.highlightedRowElement();
             if (!row) return;
 
-            const resultId = row.getAttribute('data-spotlight-result-id');
-            if (!resultId) return;
-            if (this.openSubmenuFor === resultId) return;
+            if (row.getAttribute('data-spotlight-has-actions') !== '1') {
+                this.openSubmenuFor = null;
+                return;
+            }
 
-            // Read payload only when the row advertises actions. Rows without
-            // actions still need the server-side highlight sync so the submenu
-            // from the previously-highlighted row closes when we move off it.
-            const hasActions = row.getAttribute('data-spotlight-has-actions') === '1';
+            this.loadActions(row);
+        },
+
+        // Three-dot button: the only way to open actions on the mobile sheet.
+        toggleActions(rowKey) {
+            if (this.openSubmenuFor === rowKey) {
+                this.openSubmenuFor = null;
+                return;
+            }
+
+            this.highlightedId = rowKey;
+            const row = this.highlightedRowElement();
+            if (row) this.loadActions(row);
+        },
+
+        // Each call makes the server render the palette again, search included.
+        loadActions(row) {
+            const rowKey = row.getAttribute('data-spotlight-row');
+            if (this.openSubmenuFor === rowKey) return;
+
             let payload = {};
-            if (hasActions) {
-                const raw = row.getAttribute('data-spotlight-payload');
-                if (raw) {
-                    try { payload = JSON.parse(raw); } catch (_) { payload = {}; }
-                }
-            }
+            try { payload = JSON.parse(row.getAttribute('data-spotlight-payload')) ?? {}; } catch (_) { payload = {}; }
 
-            this.submenuLoading = hasActions;
-            this.openSubmenuFor = resultId;
-            const promise = this.$wire.loadActionsForFocused(resultId, payload);
-            const finish = () => { this.submenuLoading = false; };
-            if (promise && typeof promise.then === 'function') {
-                promise.then(finish).catch(finish);
-            } else {
-                finish();
-            }
+            this.submenuLoading = true;
+            this.openSubmenuFor = rowKey;
+            const finish = () => {
+                // A slower answer for an earlier row must not end the current loading state.
+                if (this.openSubmenuFor === rowKey) this.submenuLoading = false;
+            };
+            Promise.resolve(this.$wire.loadActionsForFocused(rowKey, payload)).then(finish, finish);
         },
 
         // Esc from inside the submenu: return focus to the search input so
@@ -279,6 +430,13 @@ function spotlight() {
             return true;
         },
 
+        focusActiveChip() {
+            const chip = this.$refs.modal?.querySelector('[data-spotlight-chip][aria-pressed="true"]');
+            chip?.focus();
+
+            return Boolean(chip);
+        },
+
         moveSubmenu(delta) {
             const items = this.submenuItems();
             if (!items.length) return;
@@ -292,7 +450,8 @@ function spotlight() {
             items[next].focus();
         },
 
-        // Tab cycles through submenu actions; Shift+Tab returns to input.
+        // Tab goes through the actions, then on to the rest of the palette (for
+        // example "View all"). Shift+Tab returns to the input.
         moveSubmenuTab(event) {
             if (event.shiftKey) {
                 this.returnFocusToInput();
@@ -307,8 +466,9 @@ function spotlight() {
             const current = items.indexOf(active);
             const next = current + 1;
             if (next >= items.length) {
-                // Wrap back to input after last action
-                this.returnFocusToInput();
+                const focusable = this.focusableElements();
+                const following = focusable[focusable.indexOf(items[items.length - 1]) + 1];
+                (following ?? this.$refs.input)?.focus();
             } else {
                 this.suspendPointerHighlight();
                 items[next].focus();
@@ -382,13 +542,16 @@ function spotlight() {
             }
         },
 
+        focusableElements() {
+            return Array.from(this.$refs.modal?.querySelectorAll(FOCUSABLE_SELECTOR) ?? [])
+                .filter((el) => el.offsetParent !== null);
+        },
+
         // Minimal focus trap: cycle Tab/Shift+Tab at modal boundaries.
         trapTab(event) {
-            if (!this.isOpen) return;
-            const modal = this.$refs.modal;
-            if (!modal) return;
-            const focusable = Array.from(modal.querySelectorAll(FOCUSABLE_SELECTOR))
-                .filter((el) => !el.hasAttribute('disabled') && el.offsetParent !== null);
+            // A handler closer to the target may already have moved the focus.
+            if (!this.isOpen || event.defaultPrevented) return;
+            const focusable = this.focusableElements();
             if (!focusable.length) return;
 
             const first = focusable[0];
@@ -411,24 +574,28 @@ function spotlight() {
                 return;
             }
             const rows = modal.querySelectorAll('[data-spotlight-row]');
-            const groups = modal.querySelectorAll('[role="group"]');
+            const groups = modal.querySelectorAll('.spotlight-group');
             const count = rows.length;
-            const groupCount = groups.length;
-            const cfg = window.spotlightConfig?.announcements ?? {};
+            const failures = Array.from(groups)
+                .map((group) => group.querySelector('[data-spotlight-failed]')?.textContent.trim())
+                .filter(Boolean);
+            const groupCount = groups.length - failures.length;
+            const cfg = spotlightConfig()?.announcements ?? {};
 
             if (count === 0) {
-                this.resultsAnnouncement = cfg.empty || 'No results.';
+                this.resultsAnnouncement = failures.join(' ') || cfg.empty || 'No results.';
                 return;
             }
             if (count === 1) {
-                this.resultsAnnouncement = cfg.singular || '1 result.';
+                this.resultsAnnouncement = [cfg.singular || '1 result.', ...failures].join(' ');
                 return;
             }
 
             const template = cfg.summary || ':count results in :groups groups.';
-            this.resultsAnnouncement = template
-                .replace(':count', String(count))
-                .replace(':groups', String(groupCount));
+            this.resultsAnnouncement = [
+                template.replace(':count', String(count)).replace(':groups', String(groupCount)),
+                ...failures,
+            ].join(' ');
 
             if (justOpened && cfg.opened) {
                 // Prepend opened cue so the user hears both transitions.
@@ -501,6 +668,7 @@ if (typeof window !== 'undefined') {
             return false;
         }
         window.Alpine.data('spotlight', spotlight);
+        window.Alpine.data('spotlightTrigger', spotlightTrigger);
         return true;
     };
 
@@ -514,4 +682,4 @@ if (typeof window !== 'undefined') {
 }
 
 export default spotlight;
-export { parseShortcut, matchesShortcut };
+export { parseShortcut, matchesShortcut, shortcutLabel };
