@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-27
+
 See [docs/upgrade.md](docs/upgrade.md) for the upgrade steps.
 
 ### Added
@@ -29,7 +31,6 @@ See [docs/upgrade.md](docs/upgrade.md) for the upgrade steps.
 - After typing, the first row is highlighted and Enter opens it. The palette listened to browser events that Livewire 4 does not send.
 - Enter pressed before the results arrive opens the first new row, not an old one. Enter that ends an IME composition opens nothing.
 - The configured shortcut and the translated announcements now reach the browser script.
-
 - Focusing a result's inline action no longer steals the row highlight onto the next record. Row hover now requires real pointer movement (`mousemove`) and keyboard submenu focus briefly ignores pointer highlight.
 
 ## [0.1.0] - 2026-09-07
